@@ -175,27 +175,27 @@ milliseconds time_left(TimePoint deadline)
 }
 
 /// The server cannot be reached, or stopped answering.
-struct LinkError : std::runtime_error
+struct ServerError : std::runtime_error
 {
     using std::runtime_error::runtime_error;
 };
 
-/// A way to exchange messages with the server. Another protocol, such as RakNet, would be another Link.
-class Link
+/// A way to exchange messages with the server. Another protocol, such as RakNet, would be another Exchange.
+class Exchange
 {
 public:
-    virtual ~Link() = default;
+    virtual ~Exchange() = default;
 
     /// Sends the complete request `message` and waits for its reply. Returns the time from just before
     /// sending until the last byte of the reply arrived, or nothing if the round trip was lost. Throws if
-    /// the link is unusable.
+    /// the server cannot be reached.
     virtual std::optional<Duration> round_trip(ByteView message, std::uint32_t sequence) = 0;
 };
 
-class TcpLink : public Link
+class TcpExchange : public Exchange
 {
 public:
-    explicit TcpLink(const Endpoint& server) : reply_(netbench::max_payload_size)
+    explicit TcpExchange(const Endpoint& server) : reply_(netbench::max_payload_size)
     {
         stream_.open(IpAddress::Family::v4);
         stream_.set_non_blocking(true);
@@ -215,7 +215,7 @@ public:
             poller_.add(stream_, PollEvents::readable);
         connect_time_ = Clock::now() - start;
         if (ec)
-            throw LinkError("cannot connect over TCP: " + ec.message());
+            throw ServerError("cannot connect over TCP: " + ec.message());
     }
 
     Duration connect_time() const { return connect_time_; }
@@ -268,12 +268,12 @@ public:
 private:
     [[noreturn]] static void throw_broken(const std::string& why)
     {
-        throw LinkError("the TCP connection failed: " + why);
+        throw ServerError("the TCP connection failed: " + why);
     }
 
     [[noreturn]] static void throw_timeout(const std::string& what)
     {
-        throw LinkError(what + " timed out after " + std::to_string(tcp_timeout.count()) + " ms");
+        throw ServerError(what + " timed out after " + std::to_string(tcp_timeout.count()) + " ms");
     }
 
     void wait(TimePoint deadline, const char* what)
@@ -292,10 +292,11 @@ private:
     Duration connect_time_{};
 };
 
-class UdpLink : public Link
+class UdpExchange : public Exchange
 {
 public:
-    UdpLink(const Endpoint& server, milliseconds timeout) : server_(server), timeout_(timeout), reply_(65536)
+    UdpExchange(const Endpoint& server, milliseconds timeout)
+        : server_(server), timeout_(timeout), reply_(65536)
     {
         socket_.open(IpAddress::Family::v4);
         socket_.bind(Endpoint(IpAddress::any_v4(), 0));
@@ -310,7 +311,7 @@ public:
         std::error_code ec;
         socket_.send_to(message, server_, ec);
         if (ec && ec != std::errc::operation_would_block) // would-block: never sent, so it will time out
-            throw LinkError("cannot send over UDP: " + ec.message());
+            throw ServerError("cannot send over UDP: " + ec.message());
 
         for (;;)
         {
@@ -325,11 +326,12 @@ public:
                 continue;
             }
             if (ec)
-                throw LinkError("cannot receive over UDP: " + ec.message());
+                throw ServerError("cannot receive over UDP: " + ec.message());
 
-            // The late echo of a round trip already given up has an older sequence number.
+            // The late echo of a round trip already given up has an older sequence number. The sender is not
+            // compared: a server with several addresses may reply from another one than it was asked on.
             const auto header = netbench::read_datagram(ByteView(reply_.data(), size));
-            if (from == server_ && header && header->type == netbench::MessageType::reply &&
+            if (header && header->type == netbench::MessageType::reply &&
                 header->sequence == sequence && size == message.size())
                 return now - start;
         }
@@ -344,11 +346,11 @@ private:
     std::vector<std::uint8_t> reply_;
 };
 
-/// Builds the requests of the whole session, each with its own sequence number and new filler.
+/// Builds the requests of one client, each with its own sequence number and new filler.
 class Requests
 {
 public:
-    std::optional<Duration> round_trip(Link& link, std::size_t size)
+    std::optional<Duration> round_trip(Exchange& exchange, std::size_t size)
     {
         message_.resize(size);
         for (std::size_t i = 0; i < size; i += sizeof(std::uint64_t))
@@ -359,7 +361,7 @@ public:
         const std::uint32_t sequence = ++sequence_;
         netbench::write_header(
             {netbench::MessageType::request, sequence, static_cast<std::uint32_t>(size)}, message_);
-        return link.round_trip(message_, sequence);
+        return exchange.round_trip(message_, sequence);
     }
 
 private:
@@ -369,14 +371,14 @@ private:
 };
 
 /// A missing UDP server is only visible as silence, so ask for a sign of life before measuring.
-void probe(Link& link, Requests& requests)
+void probe(Exchange& exchange, Requests& requests)
 {
     for (int i = 0; i < max_probes; ++i)
     {
-        if (requests.round_trip(link, probe_size))
+        if (requests.round_trip(exchange, probe_size))
             return;
     }
-    throw LinkError("no answer over UDP");
+    throw ServerError("no answer over UDP");
 }
 
 // --- ping ----------------------------------------------------------------------------------------------
@@ -384,18 +386,18 @@ void probe(Link& link, Requests& requests)
 int run_ping(const Options& options, const Endpoint& server)
 {
     Requests requests;
-    std::unique_ptr<Link> link;
+    std::unique_ptr<Exchange> exchange;
     if (options.protocols.front() == Protocol::tcp)
     {
-        auto tcp = std::make_unique<TcpLink>(server);
+        auto tcp = std::make_unique<TcpExchange>(server);
         std::printf("connected to %s over TCP in %.3f ms\n", server.to_string().c_str(),
                     to_milliseconds(tcp->connect_time()));
-        link = std::move(tcp);
+        exchange = std::move(tcp);
     }
     else
     {
-        link = std::make_unique<UdpLink>(server, options.timeout);
-        probe(*link, requests);
+        exchange = std::make_unique<UdpExchange>(server, options.timeout);
+        probe(*exchange, requests);
         std::printf("%s answers over UDP\n", server.to_string().c_str());
     }
     std::fflush(stdout);
@@ -405,7 +407,7 @@ int run_ping(const Options& options, const Endpoint& server)
     for (std::uint32_t i = 1; i <= options.count; ++i)
     {
         const TimePoint start = Clock::now();
-        if (const std::optional<Duration> time = requests.round_trip(*link, options.size))
+        if (const std::optional<Duration> time = requests.round_trip(*exchange, options.size))
         {
             times.push_back(to_milliseconds(*time));
             std::printf("%u: %zu bytes, %.3f ms\n", static_cast<unsigned>(i), options.size, times.back());
@@ -488,13 +490,14 @@ private:
 };
 
 /// One run of one combination: the warm-up, then the timed round trips. Adds the results to `combination`.
-netbench::Statistics measure(Link& link, Requests& requests, std::uint32_t count, Combination& combination)
+netbench::Statistics measure(Exchange& exchange, Requests& requests, std::uint32_t count,
+                             Combination& combination)
 {
     std::vector<double> times;
     std::size_t lost = 0;
     int consecutive_losses = 0;
     const auto try_round_trip = [&] {
-        const std::optional<Duration> time = requests.round_trip(link, combination.size);
+        const std::optional<Duration> time = requests.round_trip(exchange, combination.size);
         consecutive_losses = time ? 0 : consecutive_losses + 1;
         combination.no_reply = consecutive_losses >= max_consecutive_losses;
         return time;
@@ -527,7 +530,16 @@ void print_table(const std::vector<Combination>& combinations)
     {
         std::printf("%-8s %8zu", to_string(c.protocol), c.size);
         const netbench::Statistics s = netbench::summarize(c.times, c.lost);
-        if (s.count > 0)
+        if (s.count == 0)
+        {
+            std::printf(" %9s %9s %9s %9s %9s", "-", "-", "-", "-", "-");
+            if (s.lost > 0)
+                std::printf(" %7.1f", s.loss_percent());
+            else
+                std::printf(" %7s", "-"); // given up during the warm-up
+            std::printf(" %10s %11s", "-", "-");
+        }
+        else
         {
             const auto medians = std::minmax_element(c.run_medians.begin(), c.run_medians.end());
             std::printf(" %9.3f %9.3f %9.3f %9.3f %9.3f %7.1f %10.3f %11.3f", s.min, s.median, s.mean,
@@ -550,14 +562,17 @@ int run_bench(const Options& options, const Endpoint& server)
         for (const std::size_t size : options.sizes)
         {
             if (protocol == Protocol::udp && size > netbench::max_udp_payload_size)
+            {
+                std::fprintf(stderr, "%zu bytes: TCP only, too large for UDP\n", size);
                 continue;
+            }
             combinations.push_back({protocol, size});
             uses_udp = uses_udp || protocol == Protocol::udp;
         }
     }
 
     Requests requests;
-    UdpLink udp(server, options.timeout);
+    UdpExchange udp(server, options.timeout);
     if (uses_udp)
         probe(udp, requests);
 
@@ -577,7 +592,7 @@ int run_bench(const Options& options, const Endpoint& server)
             {
                 if (combination.protocol == Protocol::tcp)
                 {
-                    TcpLink tcp(server);
+                    TcpExchange tcp(server);
                     statistics = measure(tcp, requests, options.count, combination);
                 }
                 else
@@ -618,7 +633,7 @@ int main(int argc, char** argv)
         const Endpoint& server = addresses.front();
         return options.bench ? run_bench(options, server) : run_ping(options, server);
     }
-    catch (const LinkError& error)
+    catch (const ServerError& error)
     {
         std::fprintf(stderr,
                      "error: %s\n"
