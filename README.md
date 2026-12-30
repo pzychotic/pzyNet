@@ -66,6 +66,30 @@ socket.send_to({buffer.data(), size}, from);
 include broadcast, multicast membership/TTL/loopback and the don't-fragment flag. See
 [examples/udp_echo.cpp](examples/udp_echo.cpp) and [examples/tcp_echo.cpp](examples/tcp_echo.cpp).
 
+### Testing the connection between two PCs
+
+Two of the examples measure round-trip times between two machines with the socket layer alone. Run
+[netbench_server](examples/netbench_server.cpp) on one PC and
+[netbench_client](examples/netbench_client.cpp) on the other:
+
+```bash
+netbench_server                         # or: netbench_server <port>; the default is 7777
+netbench_client ping 192.168.1.20 udp   # or tcp: one line per round trip, then a summary
+netbench_client bench 192.168.1.20      # both protocols, many payload sizes, five runs, as a table
+netbench_client bench 192.168.1.20 udp --sizes 64,1472 --runs 10 --count 500 --csv results.csv
+```
+
+Started without arguments, the client lists its options. Its times are in milliseconds, for the whole
+round trip: a request of the given payload size there, and an equally large reply back.
+
+- The server's firewall must allow the port for **both TCP and UDP**. A blocked or missing UDP server is
+  only visible as silence; the client then reports "no answer over UDP".
+- There is no authentication or encryption. Run the server on trusted networks only, and stop it afterwards.
+- `bench` tests payload sizes above 65507 bytes over TCP only, because UDP cannot carry them. UDP sizes
+  marked "fragmented" exceed 1472 bytes and are split by IP on a usual 1500-byte network. "no reply" means
+  that ten round trips in a row were lost; later runs skip that size.
+- Only IPv4 is supported.
+
 ## Transport and RakNet
 
 A protocol is a `transport::Engine`: a pure state machine that is fed datagrams and the current time and
