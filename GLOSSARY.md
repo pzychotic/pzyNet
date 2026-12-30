@@ -22,6 +22,21 @@ _Avoid_: Link, session (outside the engine internals)
 One application payload delivered over a connection with a chosen reliability, channel and priority.
 _Avoid_: Packet (that word is reserved for the Peer level), frame
 
+## Connection testing
+
+**Payload size**:
+The number of bytes the application sends in one direction of a round trip: the whole UDP payload, or the
+whole message within the TCP stream, without IP, UDP or TCP headers.
+_Avoid_: Packet size, package size
+
+**Round trip**:
+One request sent by the client and its complete echo, of the same payload size, received back.
+_Avoid_: Ping (that is RakNet's unconnected ping, or the client's mode), iteration
+
+**Run**:
+One pass of the benchmark over every selected protocol and payload size, with many round trips for each.
+_Avoid_: Using it for the repeated round trips of a single payload size
+
 ## RakNet application layer
 
 **BitStream**:
